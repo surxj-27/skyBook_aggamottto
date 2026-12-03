@@ -1,7 +1,40 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { apiClient, downloadAuthenticatedPdf, extractErrorMessage } from '../api/client';
+import {
+  apiClient,
+  downloadAuthenticatedPdf,
+  extractErrorMessage,
+  openAuthenticatedPdf,
+} from '../api/client';
 import { formatDateShort, formatTime } from '../utils/formatters';
+
+function getClientEligibilityError(booking, flight) {
+  if (!booking) return null;
+  if (booking.bookingStatus === 'CANCELLED') {
+    return 'This booking is cancelled and is not eligible for web check-in.';
+  }
+  if (booking.bookingStatus !== 'CONFIRMED') {
+    return 'Only confirmed paid bookings are eligible for web check-in.';
+  }
+  if (!flight || flight.status === 'cancelled') {
+    return 'This flight has been cancelled. Accept a rebooking offer or request a refund in My Trips.';
+  }
+  if (
+    booking.disruptionStatus === 'FLIGHT_CANCELLED' ||
+    booking.disruptionStatus === 'DISRUPTION_REJECTED'
+  ) {
+    return 'This booking has an unresolved flight disruption. Please respond to your rebooking offer in My Trips.';
+  }
+  const nowMs = Date.now();
+  const depMs = new Date(flight.departureTime).getTime();
+  if (nowMs >= depMs - 45 * 60 * 1000) {
+    return 'Web check-in is closed (within 45 minutes of departure or flight already departed).';
+  }
+  if (nowMs < depMs - 48 * 60 * 60 * 1000) {
+    return 'Web check-in opens 48 hours before scheduled flight departure.';
+  }
+  return null;
+}
 
 export default function CheckInPage() {
   const [searchParams] = useSearchParams();
@@ -13,6 +46,9 @@ export default function CheckInPage() {
   const [myConfirmedBookings, setMyConfirmedBookings] = useState([]);
   const [booking, setBooking] = useState(null);
   const [qrCodeDataUrl, setQrCodeDataUrl] = useState('');
+  const [qrPayload, setQrPayload] = useState('');
+  const [verifyResult, setVerifyResult] = useState(null);
+  const [verifyingQr, setVerifyingQr] = useState(false);
   const [loading, setLoading] = useState(false);
   const [checkingIn, setCheckingIn] = useState(false);
   const [error, setError] = useState('');
@@ -23,15 +59,20 @@ export default function CheckInPage() {
     setLoading(true);
     setError('');
     setQrCodeDataUrl('');
+    setQrPayload('');
+    setVerifyResult(null);
     try {
       const res = await apiClient.get(`/bookings/pnr/${cleanPnr}`);
       const found = res.data.booking;
       setBooking(found);
       setSeatVerify(found.selectedSeats?.[0]?.seatNo || '');
       setNameVerify(found.passengerDetails?.[0]?.fullName || '');
-      if (found.checkInStatus === 'CHECKED_IN') {
-        const checkinRes = await apiClient.post(`/bookings/${found._id}/checkin`, {});
-        setQrCodeDataUrl(checkinRes.data.qrCodeDataUrl || '');
+
+      if (found.checkInStatus === 'CHECKED_IN' && found.bookingStatus === 'CONFIRMED') {
+        const bpRes = await apiClient.get(`/bookings/${found._id}/boarding-pass-details`);
+        setBooking(bpRes.data.booking);
+        setQrCodeDataUrl(bpRes.data.qrCodeDataUrl || '');
+        setQrPayload(bpRes.data.qrPayload || '');
       }
     } catch (err) {
       setBooking(null);
@@ -69,6 +110,7 @@ export default function CheckInPage() {
     if (!booking) return;
     setCheckingIn(true);
     setError('');
+    setVerifyResult(null);
     try {
       const res = await apiClient.post(`/bookings/${booking._id}/checkin`, {
         seatNo: seatVerify,
@@ -76,10 +118,27 @@ export default function CheckInPage() {
       });
       setBooking(res.data.booking);
       setQrCodeDataUrl(res.data.qrCodeDataUrl);
+      setQrPayload(res.data.qrPayload || '');
     } catch (err) {
       setError(extractErrorMessage(err));
     } finally {
       setCheckingIn(false);
+    }
+  };
+
+  const handleVerifyQr = async () => {
+    if (!qrPayload) return;
+    setVerifyingQr(true);
+    setError('');
+    try {
+      const res = await apiClient.post('/bookings/boarding-pass/verify', {
+        qrData: qrPayload,
+      });
+      setVerifyResult(res.data);
+    } catch (err) {
+      setVerifyResult({ valid: false, error: extractErrorMessage(err) });
+    } finally {
+      setVerifyingQr(false);
     }
   };
 
@@ -95,21 +154,35 @@ export default function CheckInPage() {
     }
   };
 
+  const handleOpenBoardingPass = async () => {
+    if (!booking) return;
+    try {
+      await openAuthenticatedPdf(`/bookings/${booking._id}/boarding-pass`);
+    } catch (err) {
+      setError(extractErrorMessage(err));
+    }
+  };
+
   const flight = booking?.flight || booking?.flightId;
+  const eligibilityError = getClientEligibilityError(booking, flight);
 
   return (
     <div className="container py-4" style={{ maxWidth: 880 }}>
       <h3 className="fw-bold mb-1">Web Check-in &amp; Boarding Pass</h3>
       <p className="text-muted small mb-4">
-        Verify your booking details and generate your digital QR boarding pass.
+        Verify your booking details within 48 hours of departure to generate your unique QR
+        boarding pass.
       </p>
 
       {/* PNR Lookup */}
       <div className="sb-card p-3 p-md-4 mb-4">
         <form onSubmit={handleLookupSubmit} className="row g-2 align-items-end">
           <div className="col-md-5">
-            <label className="form-label small fw-semibold">Enter 6-Character PNR</label>
+            <label htmlFor="checkin-pnr" className="form-label small fw-semibold">
+              Enter 6-Character PNR
+            </label>
             <input
+              id="checkin-pnr"
               type="text"
               className="form-control font-mono text-uppercase"
               placeholder="e.g. K7M9PQ"
@@ -125,8 +198,11 @@ export default function CheckInPage() {
           </div>
           {myConfirmedBookings.length > 0 && (
             <div className="col-md-4">
-              <label className="form-label small fw-semibold">Or pick from My Trips</label>
+              <label htmlFor="checkin-trip-select" className="form-label small fw-semibold">
+                Or pick from My Trips
+              </label>
               <select
+                id="checkin-trip-select"
                 className="form-select"
                 value={pnrInput}
                 onChange={(e) => {
@@ -150,15 +226,26 @@ export default function CheckInPage() {
 
       {booking && flight && (
         <>
-          {booking.checkInStatus !== 'CHECKED_IN' ? (
+          {eligibilityError ? (
+            <div className="alert alert-warning">
+              <h6 className="fw-bold mb-1">
+                <i className="bi bi-exclamation-triangle-fill me-2" />
+                Not Eligible for Check-in
+              </h6>
+              <p className="mb-0 small">{eligibilityError}</p>
+            </div>
+          ) : booking.checkInStatus !== 'CHECKED_IN' ? (
             <div className="sb-card p-4">
               <h5 className="fw-bold mb-3">
                 Confirm Passenger &amp; Seat Details ({flight.airline} {flight.flightNumber})
               </h5>
               <form onSubmit={handleCompleteCheckIn} className="row g-3">
                 <div className="col-md-6">
-                  <label className="form-label small fw-semibold">Primary Passenger Name</label>
+                  <label htmlFor="checkin-name" className="form-label small fw-semibold">
+                    Primary Passenger Name
+                  </label>
                   <input
+                    id="checkin-name"
                     type="text"
                     className="form-control"
                     value={nameVerify}
@@ -167,8 +254,11 @@ export default function CheckInPage() {
                   />
                 </div>
                 <div className="col-md-6">
-                  <label className="form-label small fw-semibold">Assigned Seat Number</label>
+                  <label htmlFor="checkin-seat" className="form-label small fw-semibold">
+                    Assigned Seat Number
+                  </label>
                   <input
+                    id="checkin-seat"
                     type="text"
                     className="form-control font-mono text-uppercase"
                     value={seatVerify}
@@ -195,6 +285,9 @@ export default function CheckInPage() {
                   <h4 className="fw-bold mb-0">
                     {flight.airline} • {flight.flightNumber}
                   </h4>
+                  {booking.boardingPassRef && (
+                    <div className="small opacity-75 font-mono">REF: {booking.boardingPassRef}</div>
+                  )}
                 </div>
                 <div className="text-end">
                   <div className="small opacity-75">PNR</div>
@@ -256,16 +349,60 @@ export default function CheckInPage() {
                         style={{ maxWidth: 190 }}
                       />
                     )}
-                    <div className="small text-muted mt-2 mb-3">Scan at Boarding Gate</div>
-                    <button
-                      type="button"
-                      className="btn btn-primary w-100"
-                      onClick={handleDownloadBoardingPass}
-                    >
-                      <i className="bi bi-download me-2" /> Download PDF Boarding Pass
-                    </button>
+                    <div className="small text-muted mt-2 mb-3">
+                      Encrypted Verification Reference
+                    </div>
+                    <div className="d-grid gap-2">
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={handleDownloadBoardingPass}
+                      >
+                        <i className="bi bi-download me-1" /> Download PDF Boarding Pass
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-outline-primary btn-sm"
+                        onClick={handleOpenBoardingPass}
+                      >
+                        <i className="bi bi-box-arrow-up-right me-1" /> Open PDF
+                      </button>
+                      {qrPayload && (
+                        <button
+                          type="button"
+                          className="btn btn-outline-success btn-sm"
+                          disabled={verifyingQr}
+                          onClick={handleVerifyQr}
+                        >
+                          <i className="bi bi-shield-check me-1" />
+                          {verifyingQr ? 'Verifying QR...' : 'Verify QR Status'}
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
+
+                {verifyResult && (
+                  <div
+                    className={`alert mt-3 mb-0 small ${
+                      verifyResult.valid ? 'alert-success' : 'alert-danger'
+                    }`}
+                  >
+                    {verifyResult.valid ? (
+                      <>
+                        <i className="bi bi-patch-check-fill me-2" />
+                        <strong>QR Verified:</strong> {verifyResult.boardingPassRef} • Status:{' '}
+                        {verifyResult.checkInStatus} • Flight {verifyResult.flightNumber} (
+                        {verifyResult.route}) • Seat(s): {(verifyResult.seats || []).join(', ')}
+                      </>
+                    ) : (
+                      <>
+                        <i className="bi bi-x-circle-fill me-2" />
+                        Verification failed: {verifyResult.error || 'Invalid boarding pass'}
+                      </>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           )}

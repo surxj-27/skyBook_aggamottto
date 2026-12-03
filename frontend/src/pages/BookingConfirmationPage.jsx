@@ -1,6 +1,11 @@
 import { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { apiClient, downloadAuthenticatedPdf, extractErrorMessage } from '../api/client';
+import {
+  apiClient,
+  downloadAuthenticatedPdf,
+  extractErrorMessage,
+  openAuthenticatedPdf,
+} from '../api/client';
 import { formatDateShort, formatINR, formatTime } from '../utils/formatters';
 
 export default function BookingConfirmationPage() {
@@ -8,6 +13,7 @@ export default function BookingConfirmationPage() {
   const [booking, setBooking] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [downloadError, setDownloadError] = useState('');
   const [downloading, setDownloading] = useState(false);
 
   useEffect(() => {
@@ -30,13 +36,26 @@ export default function BookingConfirmationPage() {
 
   const handleDownloadTicket = async () => {
     setDownloading(true);
+    setDownloadError('');
     try {
       await downloadAuthenticatedPdf(
         `/bookings/${booking._id}/eticket`,
         `SkyBook-ETicket-${booking.pnr || booking._id}.pdf`
       );
     } catch (err) {
-      setError(extractErrorMessage(err));
+      setDownloadError(extractErrorMessage(err));
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  const handleOpenTicket = async () => {
+    setDownloading(true);
+    setDownloadError('');
+    try {
+      await openAuthenticatedPdf(`/bookings/${booking._id}/eticket`);
+    } catch (err) {
+      setDownloadError(extractErrorMessage(err));
     } finally {
       setDownloading(false);
     }
@@ -124,6 +143,8 @@ export default function BookingConfirmationPage() {
           </div>
         </div>
 
+        {downloadError && <div className="alert alert-danger py-2 small">{downloadError}</div>}
+
         <div className="d-flex flex-wrap justify-content-center gap-2">
           <button
             type="button"
@@ -133,6 +154,14 @@ export default function BookingConfirmationPage() {
           >
             <i className="bi bi-file-earmark-pdf me-2" />
             {downloading ? 'Generating PDF...' : 'Download E-Ticket (PDF)'}
+          </button>
+          <button
+            type="button"
+            className="btn btn-outline-primary px-4"
+            disabled={downloading}
+            onClick={handleOpenTicket}
+          >
+            <i className="bi bi-box-arrow-up-right me-2" /> Open PDF
           </button>
           <Link to={`/check-in?pnr=${booking.pnr}`} className="btn btn-outline-success px-4">
             <i className="bi bi-qr-code-scan me-2" /> Web Check-in

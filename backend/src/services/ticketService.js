@@ -1,6 +1,7 @@
 import PDFDocument from 'pdfkit';
 import QRCode from 'qrcode';
 import { getAirportByCode } from '../data/airports.js';
+import { AppError } from '../utils/errors.js';
 
 function formatDateTime(dateValue) {
   const d = new Date(dateValue);
@@ -18,18 +19,44 @@ function formatDuration(minutes) {
 }
 
 /**
+ * Build a QR payload containing ONLY a secure verification reference (no passenger PII).
+ */
+export function buildSecureQrPayload(booking) {
+  return JSON.stringify({
+    v: 1,
+    ref: booking.boardingPassRef,
+    token: booking.qrVerificationToken,
+  });
+}
+
+function streamPdfToResponse(doc, res, fileName) {
+  return new Promise((resolve, reject) => {
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.setHeader('Cache-Control', 'no-store');
+
+    res.on('finish', resolve);
+    res.on('error', reject);
+    doc.on('error', reject);
+
+    doc.pipe(res);
+    doc.end();
+  });
+}
+
+/**
  * Stream a downloadable PDF E-Ticket (FR-08).
  */
 export async function streamETicketPdf({ res, booking, flight }) {
+  if (!flight) {
+    throw new AppError('Flight record associated with this booking was not found', 404, 'FLIGHT_NOT_FOUND');
+  }
+
   const srcAirport = getAirportByCode(flight.source);
   const dstAirport = getAirportByCode(flight.destination);
 
   const doc = new PDFDocument({ size: 'A4', margin: 45 });
   const fileName = `SkyBook-ETicket-${booking.pnr || booking._id}.pdf`;
-
-  res.setHeader('Content-Type', 'application/pdf');
-  res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
-  doc.pipe(res);
 
   // Header Banner
   doc.rect(0, 0, doc.page.width, 95).fill('#0B2545');
@@ -60,11 +87,14 @@ export async function streamETicketPdf({ res, booking, flight }) {
     .fillColor('#475569')
     .fontSize(10)
     .font('Helvetica')
-    .text(`Booked On: ${formatDateTime(booking.createdAt)}`, 360, y + 2);
+    .text(`Booked On: ${formatDateTime(booking.createdAt)}`, 340, y + 2, {
+      width: 210,
+      align: 'right',
+    });
 
   // Flight Card
   y += 28;
-  doc.roundedRect(45, y, 505, 118, 8).lineWidth(1).strokeColor('#CBD5E1').stroke();
+  doc.roundedRect(45, y, 505, 122, 8).lineWidth(1).strokeColor('#CBD5E1').stroke();
   doc
     .fillColor('#0B2545')
     .fontSize(13)
@@ -75,9 +105,9 @@ export async function streamETicketPdf({ res, booking, flight }) {
     .fontSize(10)
     .font('Helvetica')
     .text(
-      `Class: ${booking.travelClass.toUpperCase()}  |  Aircraft: ${flight.aircraft || 'A320neo'}  |  Stops: ${
-        flight.stops === 0 ? 'Non-stop' : `${flight.stops} stop`
-      }`,
+      `Class: ${String(booking.travelClass || 'economy').toUpperCase()}  |  Aircraft: ${
+        flight.aircraft || 'A320neo'
+      }  |  Stops: ${flight.stops === 0 ? 'Non-stop' : `${flight.stops} stop`}`,
       62,
       y + 34
     );
@@ -114,7 +144,7 @@ export async function streamETicketPdf({ res, booking, flight }) {
     );
 
   // Passenger Manifest
-  y += 140;
+  y += 144;
   doc.fillColor('#0B2545').fontSize(13).font('Helvetica-Bold').text('Passenger Details', 45, y);
   y += 20;
 
@@ -130,12 +160,12 @@ export async function streamETicketPdf({ res, booking, flight }) {
     .text('CHECK-IN', 485, y + 7);
 
   y += 26;
-  booking.passengerDetails.forEach((p, idx) => {
+  (booking.passengerDetails || []).forEach((p, idx) => {
     doc
       .fillColor('#0F172A')
       .fontSize(10)
       .font('Helvetica')
-      .text(`${idx + 1}. ${p.fullName}`, 58, y + 6)
+      .text(`${idx + 1}. ${p.fullName}`, 58, y + 6, { width: 205, ellipsis: true })
       .text(String(p.age), 270, y + 6)
       .text(p.gender, 330, y + 6)
       .font('Helvetica-Bold')
@@ -159,9 +189,9 @@ export async function streamETicketPdf({ res, booking, flight }) {
   };
 
   const rows = [
-    ['Base Fare', `INR ${fb.baseFare.toLocaleString('en-IN')}`],
-    ['Seat Selection Charges', `INR ${fb.seatCharges.toLocaleString('en-IN')}`],
-    ['Aviation Taxes & Fees (12%)', `INR ${fb.taxes.toLocaleString('en-IN')}`],
+    ['Base Fare', `INR ${Number(fb.baseFare || 0).toLocaleString('en-IN')}`],
+    ['Seat Selection Charges', `INR ${Number(fb.seatCharges || 0).toLocaleString('en-IN')}`],
+    ['Aviation Taxes & Fees (12%)', `INR ${Number(fb.taxes || 0).toLocaleString('en-IN')}`],
   ];
 
   rows.forEach(([label, val]) => {
@@ -181,7 +211,10 @@ export async function streamETicketPdf({ res, booking, flight }) {
     .fontSize(12)
     .font('Helvetica-Bold')
     .text('Total Amount Paid', 58, y)
-    .text(`INR ${fb.totalFare.toLocaleString('en-IN')}`, 420, y, { width: 120, align: 'right' });
+    .text(`INR ${Number(fb.totalFare || booking.totalFare || 0).toLocaleString('en-IN')}`, 420, y, {
+      width: 120,
+      align: 'right',
+    });
 
   // Footer
   doc
@@ -196,37 +229,28 @@ export async function streamETicketPdf({ res, booking, flight }) {
       { align: 'center', width: 505 }
     );
 
-  doc.end();
+  await streamPdfToResponse(doc, res, fileName);
 }
 
 /**
- * Stream a downloadable PDF Boarding Pass with QR Code (FR-12).
+ * Stream a downloadable PDF Boarding Pass with a secure QR verification reference (FR-12).
  */
 export async function streamBoardingPassPdf({ res, booking, flight }) {
+  if (!flight) {
+    throw new AppError('Flight record associated with this booking was not found', 404, 'FLIGHT_NOT_FOUND');
+  }
+
   const srcAirport = getAirportByCode(flight.source);
   const dstAirport = getAirportByCode(flight.destination);
 
-  const qrPayload = JSON.stringify({
-    pnr: booking.pnr,
-    flightNumber: flight.flightNumber,
-    route: `${flight.source}-${flight.destination}`,
-    seats: booking.selectedSeats.map((s) => s.seatNo),
-    passengers: booking.passengerDetails.map((p) => p.fullName),
-    gate: booking.boardingGate || flight.gate || 'A12',
-    checkedInAt: booking.checkedInAt,
-  });
-
+  const qrPayload = buildSecureQrPayload(booking);
   const qrBuffer = await QRCode.toBuffer(qrPayload, { width: 180, margin: 1 });
 
   const doc = new PDFDocument({ size: 'A4', margin: 45 });
   const fileName = `SkyBook-BoardingPass-${booking.pnr || booking._id}.pdf`;
 
-  res.setHeader('Content-Type', 'application/pdf');
-  res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
-  doc.pipe(res);
-
   // Boarding Pass Card Container
-  doc.roundedRect(40, 45, 515, 330, 12).lineWidth(1.5).strokeColor('#0B2545').stroke();
+  doc.roundedRect(40, 45, 515, 345, 12).lineWidth(1.5).strokeColor('#0B2545').stroke();
   doc.rect(40, 45, 515, 62).fill('#0B2545');
 
   doc.fillColor('#FFFFFF').fontSize(20).font('Helvetica-Bold').text('SKYBOOK BOARDING PASS', 60, 62);
@@ -234,7 +258,9 @@ export async function streamBoardingPassPdf({ res, booking, flight }) {
     .fillColor('#38BDF8')
     .fontSize(12)
     .font('Helvetica-Bold')
-    .text(`PNR: ${booking.pnr}`, 420, 66);
+    .text(`PNR: ${booking.pnr}`, 415, 58)
+    .fontSize(9)
+    .text(`REF: ${booking.boardingPassRef || 'N/A'}`, 415, 75);
 
   // Route & Flight Info
   doc
@@ -259,12 +285,15 @@ export async function streamBoardingPassPdf({ res, booking, flight }) {
     ['SEAT(S)', booking.selectedSeats.map((s) => s.seatNo).join(', '), 60, 295],
     ['GATE', booking.boardingGate || flight.gate || 'A12', 180, 295],
     ['TERMINAL', flight.terminal || 'T1', 260, 295],
-    ['DEPARTURE', formatDateTime(flight.departureTime), 60, 338],
+    ['DEPARTURE', formatDateTime(flight.departureTime), 60, 340],
   ];
 
   details.forEach(([label, value, x, y]) => {
     doc.fillColor('#64748B').fontSize(8.5).font('Helvetica-Bold').text(label, x, y);
-    doc.fillColor('#0F172A').fontSize(12).font('Helvetica-Bold').text(value, x, y + 12);
+    doc.fillColor('#0F172A').fontSize(11.5).font('Helvetica-Bold').text(value, x, y + 12, {
+      width: 310,
+      ellipsis: true,
+    });
   });
 
   // QR Code Box
@@ -273,7 +302,8 @@ export async function streamBoardingPassPdf({ res, booking, flight }) {
     .fillColor('#64748B')
     .fontSize(8.5)
     .font('Helvetica')
-    .text('SCAN AT BOARDING GATE', 385, 285, { width: 145, align: 'center' });
+    .text('SCAN AT BOARDING GATE', 385, 285, { width: 145, align: 'center' })
+    .text(booking.boardingPassRef || '', 385, 298, { width: 145, align: 'center' });
 
-  doc.end();
+  await streamPdfToResponse(doc, res, fileName);
 }

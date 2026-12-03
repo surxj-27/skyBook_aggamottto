@@ -6,6 +6,10 @@ import { Booking } from '../models/Booking.js';
 import { Payment } from '../models/Payment.js';
 import { buildSeatsForFlight } from '../utils/seatGenerator.js';
 import { cancelUserBooking } from '../services/bookingService.js';
+import {
+  cancelFlightAndCreateOffers,
+  getAdminDisruptionOverview,
+} from '../services/disruptionService.js';
 import { runWithTransaction } from '../utils/dbTransaction.js';
 import { AppError, asyncHandler } from '../utils/errors.js';
 
@@ -198,74 +202,36 @@ router.patch(
   })
 );
 
-// PATCH /api/admin/flights/:id/cancel — Cancel flight and refund/release associated bookings
+// PATCH /api/admin/flights/:id/cancel — Cancel flight, preserve confirmed bookings, and create rebooking offers
 router.patch(
   '/flights/:id/cancel',
   asyncHandler(async (req, res) => {
-    const { updatedFlight, affectedBookings } = await runWithTransaction(async (session) => {
-      const flightQuery = Flight.findById(req.params.id);
-      if (session) flightQuery.session(session);
-      const flight = await flightQuery;
+    const reason =
+      req.body?.reason || 'Flight cancelled by airline administrator';
 
-      if (!flight) {
-        throw new AppError('Flight not found', 404, 'FLIGHT_NOT_FOUND');
-      }
-      if (flight.status === 'cancelled') {
-        throw new AppError('Flight is already cancelled', 400, 'ALREADY_CANCELLED');
-      }
-
-      flight.status = 'cancelled';
-      await flight.save(session ? { session } : {});
-
-      const bookingsQuery = Booking.find({
-        flightId: flight._id,
-        bookingStatus: { $in: ['CONFIRMED', 'PENDING_PAYMENT', 'PAYMENT_FAILED'] },
-      });
-      if (session) bookingsQuery.session(session);
-      const activeBookings = await bookingsQuery;
-
-      let count = 0;
-      for (const booking of activeBookings) {
-        const wasConfirmed = booking.bookingStatus === 'CONFIRMED';
-        booking.bookingStatus = 'CANCELLED';
-        booking.cancellationReason = 'Flight cancelled by airline administrator';
-        booking.cancelledAt = new Date();
-        booking.holdExpiresAt = null;
-        if (wasConfirmed) {
-          booking.refundStatus = 'PROCESSED';
-          booking.refundAmount = booking.totalFare;
-          if (booking.paymentId) {
-            await Payment.findByIdAndUpdate(
-              booking.paymentId,
-              { $set: { paymentStatus: 'REFUNDED' } },
-              session ? { session } : {}
-            );
-          }
-        }
-        await booking.save(session ? { session } : {});
-        count += 1;
-      }
-
-      await Seat.updateMany(
-        { flightId: flight._id },
-        {
-          $set: {
-            status: 'AVAILABLE',
-            holdExpiresAt: null,
-            heldBy: null,
-            bookingId: null,
-          },
-        },
-        session ? { session } : {}
-      );
-
-      return { updatedFlight: flight, affectedBookings: count };
+    const result = await cancelFlightAndCreateOffers({
+      flightId: req.params.id,
+      reason,
     });
 
     res.json({
       success: true,
-      flight: updatedFlight,
-      affectedBookings,
+      flight: result.flight,
+      affectedConfirmedBookings: result.affectedConfirmedBookings,
+      offersCreated: result.offersCreated,
+      offers: result.offers,
+    });
+  })
+);
+
+// GET /api/admin/disruptions — View affected bookings & rebooking offer statuses
+router.get(
+  '/disruptions',
+  asyncHandler(async (_req, res) => {
+    const data = await getAdminDisruptionOverview();
+    res.json({
+      success: true,
+      ...data,
     });
   })
 );

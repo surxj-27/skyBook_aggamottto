@@ -1,15 +1,21 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { apiClient, extractErrorMessage } from '../api/client';
 import { formatDateShort, formatINR, formatTime } from '../utils/formatters';
+
+const FLIGHTS_PER_PAGE = 20;
 
 export default function AdminDashboardPage() {
   const [tab, setTab] = useState('analytics');
   const [analytics, setAnalytics] = useState(null);
   const [flights, setFlights] = useState([]);
   const [bookings, setBookings] = useState([]);
+  const [disruptionData, setDisruptionData] = useState({ summary: null, offers: [] });
+  const [disruptionFilter, setDisruptionFilter] = useState('ALL');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
+  const [flightQuery, setFlightQuery] = useState('');
+  const [flightPage, setFlightPage] = useState(1);
 
   // Add flight form
   const [newFlight, setNewFlight] = useState({
@@ -29,19 +35,53 @@ export default function AdminDashboardPage() {
   // Inline fare edit
   const [editingFareFlightId, setEditingFareFlightId] = useState(null);
   const [fareEdit, setFareEdit] = useState({ economy: '', business: '' });
+  const [onlyBookedFlights, setOnlyBookedFlights] = useState(false);
+
+  // Inline flight cancellation modal/panel (avoids browser prompt blocking)
+  const [cancelTargetFlight, setCancelTargetFlight] = useState(null);
+  const [cancelReason, setCancelReason] = useState(
+    'Operational disruption / Flight cancelled by airline administrator'
+  );
+  const [cancellingFlight, setCancellingFlight] = useState(false);
+
+  const filteredFlights = useMemo(() => {
+    const q = flightQuery.trim().toLowerCase();
+    return flights.filter((f) => {
+      if (onlyBookedFlights && (f.bookedSeats || 0) <= 0) return false;
+      if (!q) return true;
+      return (
+        f.airline?.toLowerCase().includes(q) ||
+        f.flightNumber?.toLowerCase().includes(q) ||
+        f.source?.toLowerCase().includes(q) ||
+        f.destination?.toLowerCase().includes(q)
+      );
+    });
+  }, [flights, flightQuery, onlyBookedFlights]);
+
+  const totalFlightPages = Math.max(1, Math.ceil(filteredFlights.length / FLIGHTS_PER_PAGE));
+  const safeFlightPage = Math.min(flightPage, totalFlightPages);
+  const pagedFlights = useMemo(() => {
+    const start = (safeFlightPage - 1) * FLIGHTS_PER_PAGE;
+    return filteredFlights.slice(start, start + FLIGHTS_PER_PAGE);
+  }, [filteredFlights, safeFlightPage]);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
     setError('');
     try {
-      const [analyticsRes, flightsRes, bookingsRes] = await Promise.all([
+      const [analyticsRes, flightsRes, bookingsRes, disruptionsRes] = await Promise.all([
         apiClient.get('/admin/analytics'),
         apiClient.get('/admin/flights'),
         apiClient.get('/admin/bookings'),
+        apiClient.get('/admin/disruptions'),
       ]);
       setAnalytics(analyticsRes.data.analytics);
       setFlights(flightsRes.data.flights || []);
       setBookings(bookingsRes.data.bookings || []);
+      setDisruptionData({
+        summary: disruptionsRes.data.summary || null,
+        offers: disruptionsRes.data.offers || [],
+      });
     } catch (err) {
       setError(extractErrorMessage(err));
     } finally {
@@ -83,24 +123,32 @@ export default function AdminDashboardPage() {
     }
   };
 
-  const handleCancelFlight = async (flightId, flightNo) => {
-    if (
-      !window.confirm(
-        `Cancel flight ${flightNo}? All active bookings on this flight will be cancelled and refunded.`
-      )
-    ) {
-      return;
-    }
+  const handleOpenCancelFlight = (flight) => {
+    setCancelTargetFlight(flight);
+    setCancelReason('Operational disruption / Flight cancelled by airline administrator');
+    setError('');
+    setSuccessMsg('');
+  };
+
+  const handleConfirmCancelFlight = async (e) => {
+    e.preventDefault();
+    if (!cancelTargetFlight) return;
+    setCancellingFlight(true);
     setError('');
     setSuccessMsg('');
     try {
-      const res = await apiClient.patch(`/admin/flights/${flightId}/cancel`);
+      const res = await apiClient.patch(`/admin/flights/${cancelTargetFlight._id}/cancel`, {
+        reason: cancelReason.trim() || 'Flight cancelled by airline administrator',
+      });
       setSuccessMsg(
-        `Flight ${flightNo} cancelled. Affected bookings updated: ${res.data.affectedBookings}.`
+        `Flight ${cancelTargetFlight.flightNumber} cancelled. Affected confirmed bookings: ${res.data.affectedConfirmedBookings}. Rebooking offers created: ${res.data.offersCreated}.`
       );
+      setCancelTargetFlight(null);
       await loadAll();
     } catch (err) {
       setError(extractErrorMessage(err));
+    } finally {
+      setCancellingFlight(false);
     }
   };
 
@@ -129,11 +177,15 @@ export default function AdminDashboardPage() {
           </p>
         </div>
 
-        <div className="btn-group">
+        <div className="btn-group flex-wrap">
           {[
             { id: 'analytics', label: 'Analytics & Revenue' },
             { id: 'flights', label: `Flights (${flights.length})` },
             { id: 'bookings', label: `Bookings (${bookings.length})` },
+            {
+              id: 'disruptions',
+              label: `Disruptions & Rebooking (${disruptionData.offers.length})`,
+            },
           ].map((item) => (
             <button
               key={item.id}
@@ -343,6 +395,106 @@ export default function AdminDashboardPage() {
               </div>
 
               <div className="sb-card p-3">
+                {cancelTargetFlight && (
+                  <form
+                    onSubmit={handleConfirmCancelFlight}
+                    className="alert alert-warning border-warning mb-3"
+                    aria-label="Confirm flight cancellation"
+                  >
+                    <div className="d-flex flex-wrap justify-content-between align-items-start gap-2 mb-2">
+                      <div>
+                        <strong>
+                          Confirm Cancellation of {cancelTargetFlight.airline}{' '}
+                          {cancelTargetFlight.flightNumber} ({cancelTargetFlight.source} →{' '}
+                          {cancelTargetFlight.destination})
+                        </strong>
+                        <div className="small text-muted">
+                          All confirmed bookings on this flight will stay intact and automatically
+                          receive Rebooking Offers with eligible alternative flights.
+                        </div>
+                      </div>
+                    </div>
+                    <div className="row g-2 align-items-center">
+                      <div className="col-md-7">
+                        <input
+                          type="text"
+                          className="form-control form-control-sm"
+                          placeholder="Cancellation reason"
+                          aria-label="Cancellation reason"
+                          value={cancelReason}
+                          onChange={(e) => setCancelReason(e.target.value)}
+                          required
+                        />
+                      </div>
+                      <div className="col-md-5 d-flex gap-2 justify-content-md-end">
+                        <button
+                          type="submit"
+                          className="btn btn-danger btn-sm fw-semibold"
+                          disabled={cancellingFlight}
+                        >
+                          {cancellingFlight ? 'Cancelling Flight...' : 'Confirm Cancel Flight'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-light btn-sm border"
+                          disabled={cancellingFlight}
+                          onClick={() => setCancelTargetFlight(null)}
+                        >
+                          Keep Flight
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+                )}
+
+                <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+                  <div className="d-flex flex-wrap align-items-center gap-2">
+                    <input
+                      type="search"
+                      className="form-control form-control-sm"
+                      style={{ maxWidth: 260 }}
+                      placeholder="Filter by airline, flight no, or code..."
+                      value={flightQuery}
+                      onChange={(e) => {
+                        setFlightQuery(e.target.value);
+                        setFlightPage(1);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${
+                        onlyBookedFlights ? 'btn-dark' : 'btn-outline-secondary'
+                      }`}
+                      onClick={() => {
+                        setOnlyBookedFlights((prev) => !prev);
+                        setFlightPage(1);
+                      }}
+                    >
+                      With Booked Seats Only
+                    </button>
+                  </div>
+                  <div className="d-flex align-items-center gap-2 small text-muted">
+                    <span>
+                      Page {safeFlightPage} of {totalFlightPages} ({filteredFlights.length} flights)
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-outline-secondary btn-sm"
+                      disabled={safeFlightPage <= 1}
+                      onClick={() => setFlightPage((p) => Math.max(1, p - 1))}
+                    >
+                      Prev
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-outline-secondary btn-sm"
+                      disabled={safeFlightPage >= totalFlightPages}
+                      onClick={() => setFlightPage((p) => Math.min(totalFlightPages, p + 1))}
+                    >
+                      Next
+                    </button>
+                  </div>
+                </div>
                 <div className="table-responsive">
                   <table className="table align-middle small mb-0">
                     <thead>
@@ -357,7 +509,7 @@ export default function AdminDashboardPage() {
                       </tr>
                     </thead>
                     <tbody>
-                      {flights.map((f) => (
+                      {pagedFlights.map((f) => (
                         <tr key={f._id}>
                           <td>
                             <div className="fw-bold">{f.airline}</div>
@@ -454,7 +606,7 @@ export default function AdminDashboardPage() {
                                 <button
                                   type="button"
                                   className="btn btn-outline-danger btn-sm"
-                                  onClick={() => handleCancelFlight(f._id, f.flightNumber)}
+                                  onClick={() => handleOpenCancelFlight(f)}
                                 >
                                   Cancel Flight
                                 </button>
@@ -512,17 +664,32 @@ export default function AdminDashboardPage() {
                         </td>
                         <td className="fw-semibold">{formatINR(b.totalFare)}</td>
                         <td>
-                          <span
-                            className={`badge ${
-                              b.bookingStatus === 'CONFIRMED'
-                                ? 'bg-success'
-                                : b.bookingStatus === 'CANCELLED'
-                                ? 'bg-danger'
-                                : 'bg-secondary'
-                            }`}
-                          >
-                            {b.bookingStatus}
-                          </span>
+                          <div className="d-flex flex-column align-items-start gap-1">
+                            <span
+                              className={`badge ${
+                                b.bookingStatus === 'CONFIRMED'
+                                  ? 'bg-success'
+                                  : b.bookingStatus === 'CANCELLED'
+                                  ? 'bg-danger'
+                                  : 'bg-secondary'
+                              }`}
+                            >
+                              {b.bookingStatus}
+                            </span>
+                            {b.disruptionStatus && b.disruptionStatus !== 'NONE' && (
+                              <span
+                                className={`badge ${
+                                  b.disruptionStatus === 'REBOOKED'
+                                    ? 'bg-primary'
+                                    : b.disruptionStatus === 'DISRUPTION_REJECTED'
+                                    ? 'bg-danger-subtle text-danger-emphasis'
+                                    : 'bg-warning text-dark'
+                                }`}
+                              >
+                                {b.disruptionStatus}
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="text-end">
                           {b.bookingStatus === 'CONFIRMED' && (
@@ -541,6 +708,152 @@ export default function AdminDashboardPage() {
                 </table>
               </div>
             </div>
+          )}
+          {tab === 'disruptions' && (
+            <>
+              {disruptionData.summary && (
+                <div className="row g-3 mb-4">
+                  <div className="col-6 col-md-3">
+                    <div className="sb-card p-3">
+                      <div className="small text-muted">Pending Offers</div>
+                      <div className="fs-4 fw-bold text-warning-emphasis">
+                        {disruptionData.summary.pending}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="col-6 col-md-3">
+                    <div className="sb-card p-3">
+                      <div className="small text-muted">Accepted Offers</div>
+                      <div className="fs-4 fw-bold text-success">
+                        {disruptionData.summary.accepted}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="col-6 col-md-3">
+                    <div className="sb-card p-3">
+                      <div className="small text-muted">Rejected Offers</div>
+                      <div className="fs-4 fw-bold text-danger">
+                        {disruptionData.summary.rejected}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="col-6 col-md-3">
+                    <div className="sb-card p-3">
+                      <div className="small text-muted">Expired Offers</div>
+                      <div className="fs-4 fw-bold text-secondary">
+                        {disruptionData.summary.expired}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="sb-card p-3">
+                <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+                  <h5 className="fw-bold mb-0">Affected Bookings &amp; Rebooking Offers</h5>
+                  <div className="btn-group btn-group-sm">
+                    {['ALL', 'PENDING', 'ACCEPTED', 'REJECTED', 'EXPIRED'].map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        className={`btn ${
+                          disruptionFilter === st ? 'btn-primary' : 'btn-outline-secondary'
+                        }`}
+                        onClick={() => setDisruptionFilter(st)}
+                      >
+                        {st}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {disruptionData.offers.filter(
+                  (o) => disruptionFilter === 'ALL' || o.status === disruptionFilter
+                ).length === 0 ? (
+                  <p className="text-muted small mb-0">
+                    No disruption rebooking offers match this filter.
+                  </p>
+                ) : (
+                  <div className="table-responsive">
+                    <table className="table align-middle small mb-0">
+                      <thead>
+                        <tr className="text-muted">
+                          <th>Passenger</th>
+                          <th>PNR</th>
+                          <th>Cancelled Flight</th>
+                          <th>Alternatives / Accepted</th>
+                          <th>Offer Status</th>
+                          <th>Expires / Responded</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {disruptionData.offers
+                          .filter(
+                            (o) => disruptionFilter === 'ALL' || o.status === disruptionFilter
+                          )
+                          .map((o) => {
+                            const orig = o.originalFlightSnapshot || {};
+                            return (
+                              <tr key={o._id}>
+                                <td>
+                                  <div className="fw-semibold">{o.userId?.name || 'Passenger'}</div>
+                                  <div className="text-muted">{o.userId?.email}</div>
+                                </td>
+                                <td className="font-mono fw-bold">
+                                  {o.bookingId?.pnr || '—'}
+                                </td>
+                                <td>
+                                  <div className="fw-semibold">
+                                    {orig.airline} {orig.flightNumber}
+                                  </div>
+                                  <div className="text-muted font-mono">
+                                    {orig.source} → {orig.destination}
+                                  </div>
+                                </td>
+                                <td>
+                                  {o.status === 'ACCEPTED' && o.acceptedFlightId ? (
+                                    <div>
+                                      <span className="fw-semibold text-success">
+                                        {o.acceptedFlightId.flightNumber}
+                                      </span>{' '}
+                                      (Seats: {(o.acceptedSeats || []).join(', ')})
+                                    </div>
+                                  ) : (
+                                    <span>
+                                      {(o.alternatives || []).length} option(s) • {o.passengerCount}{' '}
+                                      {o.travelClass} pax
+                                    </span>
+                                  )}
+                                </td>
+                                <td>
+                                  <span
+                                    className={`badge ${
+                                      o.status === 'ACCEPTED'
+                                        ? 'bg-success'
+                                        : o.status === 'PENDING'
+                                        ? 'bg-warning text-dark'
+                                        : o.status === 'REJECTED'
+                                        ? 'bg-danger'
+                                        : 'bg-secondary'
+                                    }`}
+                                  >
+                                    {o.status}
+                                  </span>
+                                </td>
+                                <td className="text-muted">
+                                  {o.respondedAt
+                                    ? formatDateShort(o.respondedAt)
+                                    : formatDateShort(o.expiresAt)}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </>
           )}
         </>
       )}

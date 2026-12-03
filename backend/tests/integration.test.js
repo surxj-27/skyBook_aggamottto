@@ -152,13 +152,15 @@ test('End-to-end SkyBook integration against local MongoDB (FR-01 to FR-14)', as
   assert.equal(adminLogin.json.user.role, 'admin');
   const adminToken = adminLogin.json.token;
 
-  // 2. FR-02, FR-03, FR-11: Search DEL -> BOM + filters + sorting + fare calendar
+  // 2. FR-02, FR-03, FR-11: Search DEL -> BOM (demo inventory) + filters + sorting + fare calendar
   const searchRes = await invokeExpress(app, {
     method: 'GET',
-    url: '/api/flights/search?source=DEL&destination=BOM&date=2026-12-04&passengers=1&travelClass=economy&stops=0&sortBy=fastest',
+    url: '/api/flights/search?source=DEL&destination=BOM&date=2026-12-04&passengers=1&travelClass=economy&stops=0&sortBy=fastest&mode=demo',
   });
   assert.equal(searchRes.status, 200);
-  assert.equal(searchRes.json.count, 4);
+  assert.equal(searchRes.json.dataSource, 'demo_mongodb');
+  assert.ok(searchRes.json.count >= 4);
+  assert.ok(searchRes.json.flights.every((f) => f.stops === 0));
   const targetFlight = searchRes.json.flights[0];
 
   const calRes = await invokeExpress(app, {

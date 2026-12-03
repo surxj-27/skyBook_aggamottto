@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import mongoose from 'mongoose';
 import Razorpay from 'razorpay';
 import { env } from '../config/env.js';
 import { Booking } from '../models/Booking.js';
@@ -10,12 +11,25 @@ import { generateUniquePnr } from '../utils/pnr.js';
 import { runWithTransaction } from '../utils/dbTransaction.js';
 import { AppError } from '../utils/errors.js';
 
+const inFlightVerifications = new Map();
+
 export function isRazorpayConfigured() {
   return Boolean(
     env.razorpayKeyId &&
       env.razorpayKeySecret &&
       !env.razorpayKeyId.includes('your_key_id') &&
       !env.razorpayKeySecret.includes('your_razorpay_test_secret')
+  );
+}
+
+function extractRazorpayErrorMessage(err, fallback = 'Razorpay gateway error') {
+  if (!err) return fallback;
+  if (typeof err === 'string') return err;
+  return (
+    err?.error?.description ||
+    err?.error?.reason ||
+    err?.message ||
+    fallback
   );
 }
 
@@ -59,6 +73,9 @@ export function verifyRazorpaySignature({
  * Create a Razorpay Test Mode order for a held booking.
  */
 export async function createRazorpayOrder({ bookingId, userId, razorpayClient = null }) {
+  if (!mongoose.isValidObjectId(bookingId)) {
+    throw new AppError('Valid bookingId is required', 400, 'VALIDATION_ERROR');
+  }
   const client = getRazorpayClient(razorpayClient);
 
   return runWithTransaction(async (session) => {
@@ -138,16 +155,36 @@ export async function createRazorpayOrder({ bookingId, userId, razorpayClient = 
     }
 
     const amountInPaise = Math.round(fareBreakdown.totalFare * 100);
-    const rzpOrder = await client.orders.create({
-      amount: amountInPaise,
-      currency: 'INR',
-      receipt: `skybook_${booking._id.toString().slice(-14)}`,
-      payment_capture: 1,
-      notes: {
-        bookingId: booking._id.toString(),
-        flightNumber: flight.flightNumber,
-      },
-    });
+    if (!Number.isFinite(amountInPaise) || amountInPaise < 100) {
+      throw new AppError('Invalid payable amount for Razorpay order', 400, 'INVALID_AMOUNT');
+    }
+
+    let rzpOrder;
+    try {
+      rzpOrder = await client.orders.create({
+        amount: amountInPaise,
+        currency: 'INR',
+        receipt: `skybook_${booking._id.toString().slice(-14)}`,
+        payment_capture: 1,
+        notes: {
+          bookingId: booking._id.toString(),
+          flightNumber: flight.flightNumber,
+        },
+      });
+    } catch (err) {
+      const msg = extractRazorpayErrorMessage(err, 'Unable to create Razorpay order');
+      const upstreamStatus = err?.statusCode;
+      const mappedStatus = upstreamStatus && upstreamStatus >= 400 && upstreamStatus < 500 ? 400 : 502;
+      throw new AppError(
+        `Razorpay order creation failed: ${msg}`,
+        mappedStatus,
+        'RAZORPAY_ORDER_FAILED'
+      );
+    }
+
+    if (!rzpOrder?.id) {
+      throw new AppError('Razorpay did not return a valid order ID', 502, 'RAZORPAY_ORDER_FAILED');
+    }
 
     const [payment] = await Payment.create(
       [
@@ -198,7 +235,43 @@ export async function verifyAndConfirmPayment({
       'VALIDATION_ERROR'
     );
   }
+  if (!mongoose.isValidObjectId(bookingId)) {
+    throw new AppError('Valid bookingId is required', 400, 'VALIDATION_ERROR');
+  }
 
+  const lockKey = `${userId}:${bookingId}:${razorpayOrderId}`;
+  const existingTask = inFlightVerifications.get(lockKey);
+  if (existingTask) {
+    return existingTask;
+  }
+
+  const task = executeVerifyAndConfirmPayment({
+    bookingId,
+    userId,
+    razorpayOrderId,
+    razorpayPaymentId,
+    razorpaySignature,
+    razorpayClient,
+    webhookSecret,
+  }).finally(() => {
+    if (inFlightVerifications.get(lockKey) === task) {
+      inFlightVerifications.delete(lockKey);
+    }
+  });
+
+  inFlightVerifications.set(lockKey, task);
+  return task;
+}
+
+async function executeVerifyAndConfirmPayment({
+  bookingId,
+  userId,
+  razorpayOrderId,
+  razorpayPaymentId,
+  razorpaySignature,
+  razorpayClient,
+  webhookSecret,
+}) {
   const client = getRazorpayClient(razorpayClient);
 
   const payment = await Payment.findOne({ razorpayOrderId, bookingId });
@@ -237,13 +310,18 @@ export async function verifyAndConfirmPayment({
   try {
     rzpPayment = await client.payments.fetch(razorpayPaymentId);
   } catch (err) {
+    const reason = extractRazorpayErrorMessage(err, 'Razorpay payment fetch failed');
     await markPaymentFailed({
       payment,
       bookingId,
-      reason: `Failed to verify payment with Razorpay: ${err.message}`,
+      reason: `Failed to verify payment with Razorpay: ${reason}`,
       releaseSeats: false,
     });
-    throw new AppError('Unable to verify payment status with Razorpay', 502, 'RAZORPAY_FETCH_FAILED');
+    throw new AppError(
+      `Unable to verify payment status with Razorpay: ${reason}`,
+      502,
+      'RAZORPAY_FETCH_FAILED'
+    );
   }
 
   if (!rzpPayment || rzpPayment.order_id !== razorpayOrderId) {
@@ -267,7 +345,42 @@ export async function verifyAndConfirmPayment({
   }
 
   if (rzpPayment.status === 'authorized' && typeof client.payments.capture === 'function') {
-    rzpPayment = await client.payments.capture(razorpayPaymentId, payment.amountInPaise, 'INR');
+    try {
+      rzpPayment = await client.payments.capture(razorpayPaymentId, payment.amountInPaise, 'INR');
+    } catch (captureErr) {
+      const captureMsg = extractRazorpayErrorMessage(captureErr, 'Capture request failed');
+      // If payment was concurrently auto-captured, re-fetch to check authoritative status
+      if (/already been captured/i.test(captureMsg)) {
+        try {
+          rzpPayment = await client.payments.fetch(razorpayPaymentId);
+        } catch (refetchErr) {
+          const refetchMsg = extractRazorpayErrorMessage(refetchErr, 'Razorpay payment fetch failed');
+          await markPaymentFailed({
+            payment,
+            bookingId,
+            reason: `Failed to verify captured payment with Razorpay: ${refetchMsg}`,
+            releaseSeats: false,
+          });
+          throw new AppError(
+            `Unable to verify payment status with Razorpay: ${refetchMsg}`,
+            502,
+            'RAZORPAY_FETCH_FAILED'
+          );
+        }
+      } else {
+        await markPaymentFailed({
+          payment,
+          bookingId,
+          reason: `Payment capture failed: ${captureMsg}`,
+          releaseSeats: false,
+        });
+        throw new AppError(
+          `Unable to capture authorized Razorpay payment: ${captureMsg}`,
+          502,
+          'RAZORPAY_CAPTURE_FAILED'
+        );
+      }
+    }
   }
 
   if (rzpPayment.status !== 'captured') {
@@ -289,6 +402,10 @@ export async function verifyAndConfirmPayment({
 
   const compensate = async () => {
     if (bookedSeatIds.length > 0 && !bookingConfirmed) {
+      const currentBooking = await Booking.findById(bookingId).select('bookingStatus').lean();
+      if (currentBooking?.bookingStatus === 'CONFIRMED') {
+        return;
+      }
       const holdRestore = new Date(Date.now() + env.seatHoldMinutes * 60 * 1000);
       await Seat.updateMany(
         { _id: { $in: bookedSeatIds }, bookingId, status: 'BOOKED' },
@@ -309,6 +426,21 @@ export async function verifyAndConfirmPayment({
       throw new AppError('Booking has been cancelled', 400, 'BOOKING_CANCELLED');
     }
 
+    const latestPaymentQuery = Payment.findById(payment._id);
+    if (session) latestPaymentQuery.session(session);
+    const latestPayment = await latestPaymentQuery;
+
+    if (booking.bookingStatus === 'CONFIRMED') {
+      if (
+        latestPayment?.paymentStatus === 'PAID' ||
+        booking.paymentId?.toString() === payment._id.toString()
+      ) {
+        bookingConfirmed = true;
+        return { confirmedBooking: booking, updatedPayment: latestPayment || payment };
+      }
+      throw new AppError('Booking is already confirmed', 409, 'ALREADY_CONFIRMED');
+    }
+
     const seatIds = booking.selectedSeats.map((s) => s.seatId);
     const seatResult = await Seat.updateMany(
       {
@@ -326,8 +458,10 @@ export async function verifyAndConfirmPayment({
     );
 
     if (seatResult.modifiedCount !== seatIds.length) {
-      // Revert any partial seat transition in standalone mode
-      bookedSeatIds = seatIds;
+      // Revert only if a partial transition occurred in standalone mode
+      if (seatResult.modifiedCount > 0) {
+        bookedSeatIds = seatIds;
+      }
       throw new AppError(
         'Seat reservation expired before payment confirmation could complete',
         409,
@@ -407,6 +541,9 @@ export async function recordClientPaymentFailure({
   reason = 'Payment failed or cancelled by user',
   releaseSeats = false,
 }) {
+  if (!mongoose.isValidObjectId(bookingId)) {
+    throw new AppError('Valid bookingId is required', 400, 'VALIDATION_ERROR');
+  }
   const booking = await Booking.findById(bookingId);
   if (!booking) {
     throw new AppError('Booking not found', 404, 'BOOKING_NOT_FOUND');

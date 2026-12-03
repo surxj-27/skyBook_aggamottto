@@ -8,6 +8,7 @@ import flightRoutes from './routes/flightRoutes.js';
 import bookingRoutes from './routes/bookingRoutes.js';
 import paymentRoutes from './routes/paymentRoutes.js';
 import adminRoutes from './routes/adminRoutes.js';
+import devDemoRoutes from './routes/devDemoRoutes.js';
 import { errorHandler, notFoundHandler } from './utils/errors.js';
 
 export function createApp() {
@@ -18,6 +19,7 @@ export function createApp() {
     cors({
       origin: env.clientUrl ? env.clientUrl.split(',').map((s) => s.trim()) : '*',
       credentials: true,
+      exposedHeaders: ['Content-Disposition'],
     })
   );
   app.use(express.json({ limit: '1mb' }));
@@ -42,6 +44,10 @@ export function createApp() {
   app.use('/api/bookings', bookingRoutes);
   app.use('/api/payments', paymentRoutes);
   app.use('/api/admin', adminRoutes);
+
+  if (env.nodeEnv === 'development') {
+    app.use('/api/dev', devDemoRoutes);
+  }
 
   app.use(notFoundHandler);
   app.use(errorHandler);

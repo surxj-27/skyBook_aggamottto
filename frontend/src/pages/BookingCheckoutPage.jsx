@@ -287,6 +287,19 @@ export default function BookingCheckoutPage() {
     }
   };
 
+  const handleDevDemoPay = async () => {
+    if (!booking || !import.meta.env.DEV) return;
+    setPaying(true);
+    setPaymentError('');
+    try {
+      await apiClient.post('/dev/demo-pay', { bookingId: booking._id });
+      navigate(`/confirmation/${booking._id}`);
+    } catch (err) {
+      setPaymentError(extractErrorMessage(err, 'Dev demo payment failed.'));
+      setPaying(false);
+    }
+  };
+
   if (loading) {
     return (
       <div className="container py-5 text-center">
@@ -542,28 +555,50 @@ export default function BookingCheckoutPage() {
                     : 'Lock Seats & Proceed to Payment'}
                 </button>
               ) : (
-                <div className="d-flex flex-column flex-sm-row gap-2">
-                  <button
-                    type="button"
-                    className="btn btn-success btn-lg flex-grow-1 fw-semibold text-nowrap"
-                    disabled={paying || secondsLeft === 0}
-                    onClick={handlePayWithRazorpay}
-                  >
-                    <i className="bi bi-shield-lock me-2" />
-                    {paying
-                      ? 'Opening Razorpay...'
-                      : paymentError
-                      ? `Retry Payment (${formatINR(activeBreakdown.totalFare)})`
-                      : `Pay ${formatINR(activeBreakdown.totalFare)} with Razorpay`}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-outline-danger flex-shrink-0 text-nowrap"
-                    disabled={paying || submitting}
-                    onClick={handleReleaseHold}
-                  >
-                    Change Seats
-                  </button>
+                <div className="d-flex flex-column gap-3">
+                  <div className="d-flex flex-column flex-sm-row gap-2">
+                    <button
+                      type="button"
+                      className="btn btn-success btn-lg flex-grow-1 fw-semibold text-nowrap"
+                      disabled={paying || secondsLeft === 0}
+                      onClick={handlePayWithRazorpay}
+                    >
+                      <i className="bi bi-shield-lock me-2" />
+                      {paying
+                        ? 'Opening Razorpay...'
+                        : paymentError
+                        ? `Retry Payment (${formatINR(activeBreakdown.totalFare)})`
+                        : `Pay ${formatINR(activeBreakdown.totalFare)} with Razorpay`}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-outline-danger flex-shrink-0 text-nowrap"
+                      disabled={paying || submitting}
+                      onClick={handleReleaseHold}
+                    >
+                      Change Seats
+                    </button>
+                  </div>
+
+                  {import.meta.env.DEV && (
+                    <div className="border border-warning-subtle bg-warning-subtle rounded-3 p-3">
+                      <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
+                        <div className="small text-warning-emphasis">
+                          <span className="badge bg-warning text-dark me-2">DEV DEMO ONLY</span>
+                          Simulate a verified payment locally without Razorpay keys (disabled in
+                          production).
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-warning btn-sm fw-semibold text-nowrap"
+                          disabled={paying || secondsLeft === 0}
+                          onClick={handleDevDemoPay}
+                        >
+                          Simulate Demo Payment ({formatINR(activeBreakdown.totalFare)})
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </div>

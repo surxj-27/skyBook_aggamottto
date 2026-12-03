@@ -3,6 +3,22 @@ export function formatINR(amount) {
   return `₹${Number(amount).toLocaleString('en-IN')}`;
 }
 
+export function formatCurrency(amount, currency = 'INR') {
+  if (amount === null || amount === undefined || Number.isNaN(Number(amount))) return '—';
+  const code = String(currency || 'INR').toUpperCase();
+  if (code === 'INR') return formatINR(amount);
+  try {
+    return new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency: code,
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(Number(amount));
+  } catch {
+    return `${code} ${Number(amount).toFixed(2)}`;
+  }
+}
+
 export function formatTime(dateValue) {
   if (!dateValue) return '—';
   return new Date(dateValue).toLocaleTimeString('en-IN', {

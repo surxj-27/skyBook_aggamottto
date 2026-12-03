@@ -16,5 +16,8 @@ export const env = {
   clientUrl: process.env.CLIENT_URL || 'http://localhost:5173',
   razorpayKeyId: process.env.RAZORPAY_KEY_ID || '',
   razorpayKeySecret: process.env.RAZORPAY_KEY_SECRET || '',
+  duffelAccessToken: process.env.DUFFEL_ACCESS_TOKEN || '',
   seatHoldMinutes: parseNumber(process.env.SEAT_HOLD_MINUTES, 10),
+  checkInOpenHoursBefore: parseNumber(process.env.CHECKIN_OPEN_HOURS_BEFORE, 48),
+  checkInCloseMinutesBefore: parseNumber(process.env.CHECKIN_CLOSE_MINUTES_BEFORE, 45),
 };

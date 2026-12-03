@@ -55,7 +55,9 @@ export function errorHandler(err, req, res, _next) {
   }
 
   const statusCode = err.statusCode || 500;
-  const code = err.code || (statusCode >= 500 ? 'INTERNAL_ERROR' : 'REQUEST_ERROR');
+  const code = err.code || err?.error?.code || (statusCode >= 500 ? 'INTERNAL_ERROR' : 'REQUEST_ERROR');
+  const message =
+    err?.message || err?.error?.description || 'An unexpected error occurred';
 
   if (statusCode >= 500) {
     console.error('[SkyBook Error]', err);
@@ -65,7 +67,7 @@ export function errorHandler(err, req, res, _next) {
     success: false,
     error: {
       code,
-      message: err.message || 'An unexpected error occurred',
+      message,
       ...(err.details ? { details: err.details } : {}),
     },
   });

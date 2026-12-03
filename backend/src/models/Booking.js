@@ -114,6 +114,45 @@ const bookingSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+    boardingPassRef: {
+      type: String,
+      unique: true,
+      sparse: true,
+      uppercase: true,
+      trim: true,
+    },
+    qrVerificationToken: {
+      type: String,
+      unique: true,
+      sparse: true,
+      trim: true,
+    },
+    disruptionStatus: {
+      type: String,
+      enum: ['NONE', 'FLIGHT_CANCELLED', 'REBOOKED', 'DISRUPTION_REJECTED'],
+      default: 'NONE',
+    },
+    rebookingHistory: {
+      type: [
+        new mongoose.Schema(
+          {
+            previousFlightId: { type: mongoose.Schema.Types.ObjectId, ref: 'Flight' },
+            previousPnr: { type: String },
+            previousAirline: { type: String },
+            previousFlightNumber: { type: String },
+            previousSource: { type: String },
+            previousDestination: { type: String },
+            previousDepartureTime: { type: Date },
+            previousArrivalTime: { type: Date },
+            previousSeats: { type: [String], default: [] },
+            reason: { type: String },
+            rebookedAt: { type: Date, default: Date.now },
+          },
+          { _id: false }
+        ),
+      ],
+      default: [],
+    },
   },
   {
     timestamps: { createdAt: true, updatedAt: true },

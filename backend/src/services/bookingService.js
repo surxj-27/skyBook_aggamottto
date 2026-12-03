@@ -4,6 +4,7 @@ import { Flight } from '../models/Flight.js';
 import { Seat } from '../models/Seat.js';
 import { Booking } from '../models/Booking.js';
 import { Payment } from '../models/Payment.js';
+import { RebookingOffer } from '../models/RebookingOffer.js';
 import { calculateFareBreakdown } from '../utils/fareCalculator.js';
 import { runWithTransaction } from '../utils/dbTransaction.js';
 import { AppError } from '../utils/errors.js';
@@ -248,7 +249,12 @@ export async function cancelUserBooking({
     if (session) flightQuery.session(session);
     const flight = await flightQuery;
 
-    if (flight && new Date(flight.departureTime) <= new Date() && !isAdmin) {
+    if (
+      flight &&
+      flight.status !== 'cancelled' &&
+      new Date(flight.departureTime) <= new Date() &&
+      !isAdmin
+    ) {
       throw new AppError(
         'Cannot cancel a booking after flight departure',
         400,
@@ -272,6 +278,11 @@ export async function cancelUserBooking({
           session ? { session } : {}
         );
       }
+      await RebookingOffer.updateMany(
+        { bookingId: booking._id, status: 'PENDING' },
+        { $set: { status: 'EXPIRED', respondedAt: new Date() } },
+        session ? { session } : {}
+      );
     }
 
     await booking.save(session ? { session } : {});

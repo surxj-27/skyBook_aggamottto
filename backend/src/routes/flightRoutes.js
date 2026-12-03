@@ -2,6 +2,7 @@ import express from 'express';
 import { Flight } from '../models/Flight.js';
 import { Seat } from '../models/Seat.js';
 import { getAirportByCode, searchAirports } from '../data/airports.js';
+import { isDuffelConfigured, searchDuffelOffers } from '../services/duffelService.js';
 import { AppError, asyncHandler } from '../utils/errors.js';
 
 const router = express.Router();
@@ -57,7 +58,7 @@ router.get(
     const flights = await Flight.find({
       source,
       destination,
-      status: { $ne: 'cancelled' },
+      status: { $nin: ['cancelled', 'completed'] },
       travelClasses: travelClass,
       departureTime: { $gte: new Date(), $lte: endDate },
     }).lean();
@@ -125,6 +126,148 @@ router.get(
   })
 );
 
+function applySearchFiltersAndSort(enriched, query) {
+  const airlines = [...new Set(enriched.map((f) => f.airline))].sort();
+  const faresList = enriched.map((f) => f.fare);
+  const currencies = [...new Set(enriched.map((f) => f.currency || 'INR'))];
+  const facets = {
+    airlines,
+    minPrice: faresList.length ? Math.min(...faresList) : 0,
+    maxPrice: faresList.length ? Math.max(...faresList) : 0,
+    stopsOptions: [...new Set(enriched.map((f) => f.stops))].sort((a, b) => a - b),
+    currency: currencies[0] || 'INR',
+  };
+
+  let filtered = [...enriched];
+
+  if (query.airline) {
+    const allowedAirlines = String(query.airline)
+      .split(',')
+      .map((a) => a.trim().toLowerCase())
+      .filter(Boolean);
+    if (allowedAirlines.length > 0) {
+      filtered = filtered.filter((f) => allowedAirlines.includes(f.airline.toLowerCase()));
+    }
+  }
+
+  if (query.stops !== undefined && query.stops !== '') {
+    const stopValues = String(query.stops)
+      .split(',')
+      .map((s) => s.trim());
+    filtered = filtered.filter((f) => {
+      if (stopValues.includes('2+') && f.stops >= 2) return true;
+      return stopValues.includes(String(f.stops));
+    });
+  }
+
+  if (query.minPrice !== undefined && query.minPrice !== '') {
+    const minP = Number(query.minPrice);
+    if (Number.isFinite(minP)) filtered = filtered.filter((f) => f.fare >= minP);
+  }
+
+  if (query.maxPrice !== undefined && query.maxPrice !== '') {
+    const maxP = Number(query.maxPrice);
+    if (Number.isFinite(maxP)) filtered = filtered.filter((f) => f.fare <= maxP);
+  }
+
+  if (query.departureWindow) {
+    const windows = String(query.departureWindow)
+      .split(',')
+      .map((w) => w.trim().toLowerCase());
+    filtered = filtered.filter((f) => windows.includes(f.departureWindow));
+  }
+
+  if (query.arrivalWindow) {
+    const windows = String(query.arrivalWindow)
+      .split(',')
+      .map((w) => w.trim().toLowerCase());
+    filtered = filtered.filter((f) => windows.includes(f.arrivalWindow));
+  }
+
+  const sortBy = String(query.sortBy || 'cheapest').toLowerCase();
+  if (sortBy === 'fastest') {
+    filtered.sort((a, b) => a.duration - b.duration || a.fare - b.fare);
+  } else if (sortBy === 'earliest') {
+    filtered.sort(
+      (a, b) => new Date(a.departureTime) - new Date(b.departureTime) || a.fare - b.fare
+    );
+  } else {
+    filtered.sort((a, b) => a.fare - b.fare || a.duration - b.duration);
+  }
+
+  return { facets, filtered };
+}
+
+async function searchDemoMongoFlights({ source, destination, dateStr, passengers, travelClass }) {
+  const [year, month, day] = dateStr.split('-').map(Number);
+  const dayStart = new Date(year, month - 1, day, 0, 0, 0, 0);
+  const dayEnd = new Date(year, month - 1, day, 23, 59, 59, 999);
+  const now = new Date();
+
+  const matchedFlights = await Flight.find({
+    source,
+    destination,
+    status: { $nin: ['cancelled', 'completed'] },
+    travelClasses: travelClass,
+    departureTime: {
+      $gte: dayStart > now ? dayStart : now,
+      $lte: dayEnd,
+    },
+  }).lean();
+
+  const routeFlights = await Flight.find({
+    source,
+    destination,
+    status: { $nin: ['cancelled', 'completed'] },
+    travelClasses: travelClass,
+    departureTime: { $gte: now },
+  })
+    .select('fares')
+    .lean();
+  const routeFares = routeFlights.map((f) => f.fares?.[travelClass]).filter(Boolean);
+
+  const flightIds = matchedFlights.map((f) => f._id);
+  const seatCountsRaw = await Seat.aggregate([
+    {
+      $match: {
+        flightId: { $in: flightIds },
+        class: travelClass,
+        $or: [{ status: 'AVAILABLE' }, { status: 'HELD', holdExpiresAt: { $lte: now } }],
+      },
+    },
+    {
+      $group: {
+        _id: '$flightId',
+        availableSeats: { $sum: 1 },
+      },
+    },
+  ]);
+
+  const seatCountMap = new Map(seatCountsRaw.map((s) => [s._id.toString(), s.availableSeats]));
+
+  return matchedFlights
+    .map((flight) => {
+      const availableSeats = seatCountMap.get(flight._id.toString()) || 0;
+      const fare = flight.fares?.[travelClass] || 0;
+      return {
+        ...flight,
+        dataSource: 'demo_mongodb',
+        isBookableInMongoDb: true,
+        currency: 'INR',
+        travelClass,
+        fare,
+        totalAmount: fare * passengers,
+        availableSeats,
+        priceInsight: classifyFareInsight(fare, routeFares),
+        sourceAirport: getAirportByCode(flight.source),
+        destinationAirport: getAirportByCode(flight.destination),
+        departureWindow: getTimeWindow(flight.departureTime),
+        arrivalWindow: getTimeWindow(flight.arrivalTime),
+      };
+    })
+    .filter((flight) => flight.availableSeats >= passengers);
+}
+
 // GET /api/flights/search
 router.get(
   '/search',
@@ -134,6 +277,7 @@ router.get(
     const dateStr = String(req.query.date || '').trim();
     const passengers = Math.max(Number(req.query.passengers) || 1, 1);
     const travelClass = req.query.travelClass === 'business' ? 'business' : 'economy';
+    const requestedMode = String(req.query.mode || 'auto').toLowerCase();
 
     if (!source || !destination || !dateStr) {
       throw new AppError(
@@ -152,141 +296,78 @@ router.get(
       throw new AppError('Invalid date format. Expected YYYY-MM-DD', 400, 'VALIDATION_ERROR');
     }
 
-    const dayStart = new Date(year, month - 1, day, 0, 0, 0, 0);
-    const dayEnd = new Date(year, month - 1, day, 23, 59, 59, 999);
-    const now = new Date();
-
-    const matchedFlights = await Flight.find({
-      source,
-      destination,
-      status: { $ne: 'cancelled' },
-      travelClasses: travelClass,
-      departureTime: {
-        $gte: dayStart > now ? dayStart : now,
-        $lte: dayEnd,
-      },
-    }).lean();
-
-    // Fetch route baseline fares across dataset for Price Insight labels
-    const routeFlights = await Flight.find({
-      source,
-      destination,
-      status: { $ne: 'cancelled' },
-      travelClasses: travelClass,
-      departureTime: { $gte: now },
-    })
-      .select('fares')
-      .lean();
-    const routeFares = routeFlights.map((f) => f.fares?.[travelClass]).filter(Boolean);
-
-    const flightIds = matchedFlights.map((f) => f._id);
-    const seatCountsRaw = await Seat.aggregate([
-      {
-        $match: {
-          flightId: { $in: flightIds },
-          class: travelClass,
-          $or: [{ status: 'AVAILABLE' }, { status: 'HELD', holdExpiresAt: { $lte: now } }],
-        },
-      },
-      {
-        $group: {
-          _id: '$flightId',
-          availableSeats: { $sum: 1 },
-        },
-      },
-    ]);
-
-    const seatCountMap = new Map(seatCountsRaw.map((s) => [s._id.toString(), s.availableSeats]));
-
-    const enriched = matchedFlights
-      .map((flight) => {
-        const availableSeats = seatCountMap.get(flight._id.toString()) || 0;
-        const fare = flight.fares?.[travelClass] || 0;
-        return {
-          ...flight,
-          travelClass,
-          fare,
-          availableSeats,
-          priceInsight: classifyFareInsight(fare, routeFares),
-          sourceAirport: getAirportByCode(flight.source),
-          destinationAirport: getAirportByCode(flight.destination),
-          departureWindow: getTimeWindow(flight.departureTime),
-          arrivalWindow: getTimeWindow(flight.arrivalTime),
-        };
-      })
-      .filter((flight) => flight.availableSeats >= passengers);
-
-    // Compute facets before applying filters
-    const airlines = [...new Set(enriched.map((f) => f.airline))].sort();
-    const faresList = enriched.map((f) => f.fare);
-    const facets = {
-      airlines,
-      minPrice: faresList.length ? Math.min(...faresList) : 0,
-      maxPrice: faresList.length ? Math.max(...faresList) : 0,
-      stopsOptions: [...new Set(enriched.map((f) => f.stops))].sort((a, b) => a - b),
-    };
-
-    // Apply optional filters
-    let filtered = [...enriched];
-
-    if (req.query.airline) {
-      const allowedAirlines = String(req.query.airline)
-        .split(',')
-        .map((a) => a.trim().toLowerCase())
-        .filter(Boolean);
-      if (allowedAirlines.length > 0) {
-        filtered = filtered.filter((f) => allowedAirlines.includes(f.airline.toLowerCase()));
-      }
+    if (!['auto', 'duffel', 'demo'].includes(requestedMode)) {
+      throw new AppError('Invalid search mode. Expected auto, duffel, or demo', 400, 'VALIDATION_ERROR');
     }
 
-    if (req.query.stops !== undefined && req.query.stops !== '') {
-      const stopValues = String(req.query.stops)
-        .split(',')
-        .map((s) => s.trim());
-      filtered = filtered.filter((f) => {
-        if (stopValues.includes('2+') && f.stops >= 2) return true;
-        return stopValues.includes(String(f.stops));
+    let items = [];
+    let dataSource = 'demo_mongodb';
+    let isFallback = false;
+    let fallbackReason = null;
+
+    if (requestedMode === 'duffel') {
+      const duffelResult = await searchDuffelOffers({
+        source,
+        destination,
+        date: dateStr,
+        passengers,
+        travelClass,
       });
-    }
-
-    if (req.query.minPrice !== undefined && req.query.minPrice !== '') {
-      const minP = Number(req.query.minPrice);
-      if (Number.isFinite(minP)) filtered = filtered.filter((f) => f.fare >= minP);
-    }
-
-    if (req.query.maxPrice !== undefined && req.query.maxPrice !== '') {
-      const maxP = Number(req.query.maxPrice);
-      if (Number.isFinite(maxP)) filtered = filtered.filter((f) => f.fare <= maxP);
-    }
-
-    if (req.query.departureWindow) {
-      const windows = String(req.query.departureWindow)
-        .split(',')
-        .map((w) => w.trim().toLowerCase());
-      filtered = filtered.filter((f) => windows.includes(f.departureWindow));
-    }
-
-    if (req.query.arrivalWindow) {
-      const windows = String(req.query.arrivalWindow)
-        .split(',')
-        .map((w) => w.trim().toLowerCase());
-      filtered = filtered.filter((f) => windows.includes(f.arrivalWindow));
-    }
-
-    // Apply sorting
-    const sortBy = String(req.query.sortBy || 'cheapest').toLowerCase();
-    if (sortBy === 'fastest') {
-      filtered.sort((a, b) => a.duration - b.duration || a.fare - b.fare);
-    } else if (sortBy === 'earliest') {
-      filtered.sort(
-        (a, b) => new Date(a.departureTime) - new Date(b.departureTime) || a.fare - b.fare
-      );
+      items = duffelResult.offers;
+      dataSource = 'duffel_test';
+    } else if (requestedMode === 'demo') {
+      items = await searchDemoMongoFlights({
+        source,
+        destination,
+        dateStr,
+        passengers,
+        travelClass,
+      });
+      dataSource = 'demo_mongodb';
+    } else if (isDuffelConfigured()) {
+      try {
+        const duffelResult = await searchDuffelOffers({
+          source,
+          destination,
+          date: dateStr,
+          passengers,
+          travelClass,
+        });
+        items = duffelResult.offers;
+        dataSource = 'duffel_test';
+      } catch (err) {
+        // Fallback strictly to demo MongoDB inventory without mixing live and simulated offers
+        items = await searchDemoMongoFlights({
+          source,
+          destination,
+          dateStr,
+          passengers,
+          travelClass,
+        });
+        dataSource = 'demo_mongodb';
+        isFallback = true;
+        fallbackReason = err.message;
+      }
     } else {
-      filtered.sort((a, b) => a.fare - b.fare || a.duration - b.duration);
+      items = await searchDemoMongoFlights({
+        source,
+        destination,
+        dateStr,
+        passengers,
+        travelClass,
+      });
+      dataSource = 'demo_mongodb';
+      isFallback = true;
+      fallbackReason = 'DUFFEL_ACCESS_TOKEN is not configured';
     }
+
+    const { facets, filtered } = applySearchFiltersAndSort(items, req.query);
 
     res.json({
       success: true,
+      dataSource,
+      isFallback,
+      ...(fallbackReason ? { fallbackReason } : {}),
       count: filtered.length,
       facets,
       flights: filtered,
@@ -304,15 +385,19 @@ router.get(
     }
 
     const now = new Date();
-    const seats = await Seat.find({ flightId: flight._id }).lean();
+    const isBookable =
+      !['cancelled', 'completed'].includes(flight.status) && new Date(flight.departureTime) > now;
     const availableByClass = { economy: 0, business: 0 };
 
-    for (const s of seats) {
-      const isAvailable =
-        s.status === 'AVAILABLE' ||
-        (s.status === 'HELD' && s.holdExpiresAt && new Date(s.holdExpiresAt) <= now);
-      if (isAvailable) {
-        availableByClass[s.class] += 1;
+    if (isBookable) {
+      const seats = await Seat.find({ flightId: flight._id }).lean();
+      for (const s of seats) {
+        const isAvailable =
+          s.status === 'AVAILABLE' ||
+          (s.status === 'HELD' && s.holdExpiresAt && new Date(s.holdExpiresAt) <= now);
+        if (isAvailable) {
+          availableByClass[s.class] += 1;
+        }
       }
     }
 
@@ -320,6 +405,7 @@ router.get(
       success: true,
       flight: {
         ...flight,
+        isBookable,
         sourceAirport: getAirportByCode(flight.source),
         destinationAirport: getAirportByCode(flight.destination),
         availableByClass,
@@ -338,6 +424,20 @@ router.get(
     }
 
     const now = new Date();
+    if (flight.status === 'cancelled') {
+      throw new AppError(
+        'This flight has been cancelled and is no longer available for booking.',
+        400,
+        'FLIGHT_CANCELLED'
+      );
+    }
+    if (flight.status === 'completed' || new Date(flight.departureTime) <= now) {
+      throw new AppError(
+        'This flight is no longer available for booking.',
+        400,
+        'FLIGHT_UNAVAILABLE'
+      );
+    }
     const rawSeats = await Seat.find({ flightId: flight._id })
       .sort({ row: 1, col: 1 })
       .lean();
