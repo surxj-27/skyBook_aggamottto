@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import { Booking } from '../models/Booking.js';
 import { Flight } from '../models/Flight.js';
 import { RebookingOffer } from '../models/RebookingOffer.js';
@@ -424,8 +425,12 @@ export async function getAdminDisruptionOverview() {
  * preserves original flight history, releases old seats, and prevents double-booking/duplicate accepts.
  */
 export async function acceptRebookingOffer({ offerId, selectedFlightId, userId }) {
-  if (!selectedFlightId) {
-    throw new AppError('selectedFlightId is required to accept a rebooking offer', 400, 'VALIDATION_ERROR');
+  if (!mongoose.isValidObjectId(offerId) || !mongoose.isValidObjectId(selectedFlightId)) {
+    throw new AppError(
+      'Valid offerId and selectedFlightId are required to accept a rebooking offer',
+      400,
+      'VALIDATION_ERROR'
+    );
   }
 
   const now = new Date();
@@ -566,6 +571,8 @@ export async function acceptRebookingOffer({ offerId, selectedFlightId, userId }
       const locked = await Seat.findOneAndUpdate(
         {
           _id: candidate._id,
+          flightId: altFlight._id,
+          class: booking.travelClass,
           $or: [{ status: 'AVAILABLE' }, { status: 'HELD', holdExpiresAt: { $lte: now } }],
         },
         {
@@ -592,16 +599,9 @@ export async function acceptRebookingOffer({ offerId, selectedFlightId, userId }
       );
     }
 
-    // 5. Release old seats from the cancelled flight
-    const oldSeatIds = booking.selectedSeats.map((s) => s.seatId);
-    await Seat.updateMany(
-      { _id: { $in: oldSeatIds }, bookingId: booking._id },
-      { $set: { status: 'AVAILABLE', holdExpiresAt: null, heldBy: null, bookingId: null } },
-      session ? { session } : {}
-    );
-
-    // 6. Preserve booking history & original flight details, update booking + generate updated PNR
+    // 5. Preserve booking history & original flight details, update booking + generate updated PNR
     const origSnap = claimedOffer.originalFlightSnapshot;
+    const oldSeatIds = booking.selectedSeats.map((s) => s.seatId);
     const oldSeatNos = booking.selectedSeats.map((s) => s.seatNo);
     previousBookingSnapshot = { pnr: booking.pnr };
 
@@ -645,6 +645,13 @@ export async function acceptRebookingOffer({ offerId, selectedFlightId, userId }
     claimedOffer.acceptedFlightId = altFlight._id;
     claimedOffer.acceptedSeats = newBookedSeats.map((s) => s.seatNo);
     await claimedOffer.save(session ? { session } : {});
+
+    // 6. Release old seats on the original flight ONLY after booking rebooking & offer persistence succeed
+    await Seat.updateMany(
+      { _id: { $in: oldSeatIds }, bookingId: booking._id },
+      { $set: { status: 'AVAILABLE', holdExpiresAt: null, heldBy: null, bookingId: null } },
+      session ? { session } : {}
+    );
 
     return { offer: claimedOffer, booking };
   }, compensate);

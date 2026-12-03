@@ -22,6 +22,10 @@ export async function reserveSeatsAndCreateBooking({
   passengerDetails,
   contactInfo,
 }) {
+  if (!mongoose.isValidObjectId(flightId)) {
+    throw new AppError('Valid flightId is required', 400, 'VALIDATION_ERROR');
+  }
+
   if (!Array.isArray(seatNumbers) || seatNumbers.length === 0) {
     throw new AppError('At least one seat must be selected', 400, 'VALIDATION_ERROR');
   }
